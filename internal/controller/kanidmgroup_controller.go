@@ -79,6 +79,7 @@ func (r *KanidmGroupReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return ctrl.Result{}, err
 	}
 
+	// Add a preliminary Unknown condition if there are none set yet
 	if len(group.Status.Conditions) == 0 {
 		err := r.updateStatusCondition(ctx, req, group, typeExists, metav1.ConditionUnknown, "Reconciling", "Starting reconciliation.")
 		if err != nil {
@@ -87,6 +88,7 @@ func (r *KanidmGroupReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		}
 	}
 
+	// Check for existing finalizer, add if it does not exist
 	if !controllerutil.ContainsFinalizer(group, kanidmGroupFinalizer) {
 		l.Info("Adding finalizer to KanidmGroup")
 		err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
@@ -142,6 +144,7 @@ func (r *KanidmGroupReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return r.reconcileDelete(ctx, req, group, kClient)
 	}
 
+	// Create Kanidm group
 	return r.reconcileCreateOrUpdate(ctx, req, group, kClient)
 }
 
@@ -149,6 +152,7 @@ func (r *KanidmGroupReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 func (r *KanidmGroupReconciler) reconcileCreateOrUpdate(ctx context.Context, req ctrl.Request, group *kanidmv1alpha1.KanidmGroup, kClient *kanidmClient.Client) (ctrl.Result, error) {
 	l := log.FromContext(ctx)
 
+	// Attempt to find group with name, if none found create group
 	if _, err := kClient.GetGroup(ctx, group.Name); err != nil {
 		if errors.Is(err, kanidmClient.ErrNotFound) {
 			l.Info("Creating new Kanidm group")
@@ -167,17 +171,20 @@ func (r *KanidmGroupReconciler) reconcileCreateOrUpdate(ctx context.Context, req
 		}
 	}
 
+	// Update status Condition to show that group exists
 	err := r.updateStatusCondition(ctx, req, group, typeExists, metav1.ConditionTrue, "Exists", "Group exists.")
 	if err != nil {
 		l.Error(err, "Error updating status condition for group Exists")
 		return ctrl.Result{}, err
 	}
 
+	// Refresh kGroup with updated information from Kanidm
 	kGroup, err := kClient.GetGroup(ctx, group.Name)
 	if err != nil {
 		l.Error(err, "Error finding Kanidm group")
 	}
 
+	// Compare desired group members with members pulled from Kanidm group. If these differ, updating group.
 	if err := r.compareGroupMembers(group.Spec.Members, kGroup.Members); err != nil {
 		l.Info("Updating Kanidm group members")
 		if err = kClient.UpdateGroup(ctx, kGroup.ID, group.Spec.Description, group.Spec.Members); err != nil {
@@ -203,6 +210,7 @@ func (r *KanidmGroupReconciler) reconcileCreateOrUpdate(ctx context.Context, req
 		}
 	}
 
+	// Update final status fields to indicate Ready and group information
 	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		if err := r.Get(ctx, req.NamespacedName, group); err != nil {
 			l.Error(err, "Failed to re-fetch KanidmGroup")
@@ -224,10 +232,13 @@ func (r *KanidmGroupReconciler) reconcileCreateOrUpdate(ctx context.Context, req
 	return ctrl.Result{}, nil
 }
 
+// reconcileDelete deletes existing Kanidm groups on the target server.
 func (r *KanidmGroupReconciler) reconcileDelete(ctx context.Context, req ctrl.Request, group *kanidmv1alpha1.KanidmGroup, kClient *kanidmClient.Client) (ctrl.Result, error) {
 	l := log.FromContext(ctx)
 
+	// If resource has finalizer, go through finalizer actions
 	if controllerutil.ContainsFinalizer(group, kanidmGroupFinalizer) {
+		// Lookup group by name in Kanidm
 		l.Info("Looking up Kanidm group for deletion")
 		kanidmGroup, err := kClient.GetGroup(ctx, group.Name)
 		if err != nil {
@@ -238,18 +249,21 @@ func (r *KanidmGroupReconciler) reconcileDelete(ctx context.Context, req ctrl.Re
 			l.Error(err, "Error retrieving group from Kanidm for deletion")
 			return ctrl.Result{}, err
 		} else {
+			// Update status Condition to indicate the finalizing process has started
 			l.Info("Marking KanidmGroup for deletion")
-			err = r.updateStatusCondition(ctx, req, group, typeDegraded, metav1.ConditionUnknown, "Finalizing", "Performatin finalizer operations.")
+			err = r.updateStatusCondition(ctx, req, group, typeDegraded, metav1.ConditionUnknown, "Finalizing", "Performing finalizer operations.")
 			if err != nil {
 				l.Error(err, "Error updating status condition to indicate performing finalizers")
 			}
 
+			// Delete group from Kanidm target server
 			l.Info("Deleting Kanidm group")
 			if err := kClient.DeleteGroup(ctx, kanidmGroup.ID); err != nil {
 				l.Error(err, "Error deleting Kanidm group")
 				return ctrl.Result{}, err
 			}
 
+			// Verify group deleted from Kanidm target server
 			l.Info("Verifying that Kanidm group was deleted")
 			kanidmGroup, err = kClient.GetGroup(ctx, kanidmGroup.ID)
 			if err == nil {
@@ -257,6 +271,7 @@ func (r *KanidmGroupReconciler) reconcileDelete(ctx context.Context, req ctrl.Re
 				return ctrl.Result{}, nil
 			}
 
+			// Update status Condition to indicate finalizer operations are finished
 			l.Info("Marking finalizer operations finished")
 			err = r.updateStatusCondition(ctx, req, group, typeDegraded, metav1.ConditionTrue, "Finalizing", "All finalizer operations finished.")
 			if err != nil {
@@ -264,6 +279,7 @@ func (r *KanidmGroupReconciler) reconcileDelete(ctx context.Context, req ctrl.Re
 			}
 		}
 
+		// Remove finalizer after all actions have been completed
 		l.Info("Removing finalizer on KanidmGroup resource")
 		err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
 			if err := r.Get(ctx, req.NamespacedName, group); err != nil {
@@ -292,6 +308,7 @@ func (r *KanidmGroupReconciler) reconcileDelete(ctx context.Context, req ctrl.Re
 	return ctrl.Result{RequeueAfter: time.Second * 5}, nil
 }
 
+// updateStatusCondition updates a resource status Condition with a given Type, Status, Reason, and Message
 func (r *KanidmGroupReconciler) updateStatusCondition(ctx context.Context, req ctrl.Request, group *kanidmv1alpha1.KanidmGroup, conditionType string, status metav1.ConditionStatus, reason, message string) error {
 	l := logf.FromContext(ctx)
 
@@ -320,6 +337,7 @@ func (r *KanidmGroupReconciler) updateStatusCondition(ctx context.Context, req c
 	return nil
 }
 
+// compareGroupMembers normalizes, sorts, and compares two lists of group members that are represented by slices of string values
 func (r *KanidmGroupReconciler) compareGroupMembers(desiredMembers, actualMembers []string) error {
 	normalizedMembers := make([]string, len(actualMembers))
 	if len(actualMembers) > 0 {
