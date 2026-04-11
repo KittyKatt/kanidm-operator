@@ -1,0 +1,18 @@
+apiVersion: kanidm.k8ekat.dev/v1alpha1
+kind: KanidmGroup
+metadata:
+  labels:
+    app.kubernetes.io/name: kanidm-operator
+    app.kubernetes.io/managed-by: kustomize
+  name: kanidmgroup-sample
+spec:
+  name: test-group
+  description: "I am a test group"
+  members:
+  - test-user
+  kanidmRef:
+    url: "https://idm.example.com"
+    secretRef:
+      namespace: kanidm-operator-system
+      secretName: my-idm-auth
+      secretKey: my-service-account-token
