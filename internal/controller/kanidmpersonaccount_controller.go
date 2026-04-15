@@ -111,7 +111,7 @@ func (r *KanidmPersonAccountReconciler) Reconcile(ctx context.Context, req ctrl.
 		if apierrors.IsNotFound(err) {
 			l.Error(err, "Unable to fetch admin Secret: Secret Not Found")
 			return ctrl.Result{RequeueAfter: time.Second * 10}, nil
-		} else if errors.Is(err, fmt.Errorf(errorSecretKeyNotFound)) {
+		} else if errors.Is(err, errors.New(errorSecretKeyNotFound)) {
 			l.Error(err, "Unable to fetch admin Secret: Secret key not found in Secret data")
 			return ctrl.Result{RequeueAfter: time.Second * 10}, nil
 		}
@@ -415,7 +415,7 @@ func (r *KanidmPersonAccountReconciler) reconcileDelete(ctx context.Context, req
 
 			// Verify person deleted from Kanidm target server
 			l.Info("Verifying that Kanidm person was deleted")
-			kanidmPersonAccount, err = kClient.GetPerson(ctx, kanidmPersonAccount.ID)
+			_, err = kClient.GetPerson(ctx, kanidmPersonAccount.ID)
 			if err == nil {
 				l.Info("Kanidm person still exists after delete, requeuing")
 				return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
@@ -453,7 +453,7 @@ func (r *KanidmPersonAccountReconciler) compareMailAddresses(desiredAddresses, a
 	slices.Sort(act)
 	slices.Sort(des)
 	if !slices.Equal(act, des) {
-		err := fmt.Errorf("Mail address slices not equal. Desired: %s, Actual: %s", des, act)
+		err := fmt.Errorf("mail address slices not equal. desired: %s, actual: %s", des, act)
 		return err
 	}
 	return nil

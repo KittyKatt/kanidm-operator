@@ -103,7 +103,7 @@ func (r *KanidmGroupReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		if apierrors.IsNotFound(err) {
 			l.Error(err, "Unable to fetch admin Secret: Secret Not Found")
 			return ctrl.Result{RequeueAfter: time.Second * 10}, nil
-		} else if errors.Is(err, fmt.Errorf(errorSecretKeyNotFound)) {
+		} else if errors.Is(err, errors.New(errorSecretKeyNotFound)) {
 			l.Error(err, "Unable to fetch admin Secret: Secret key not found in Secret data")
 			return ctrl.Result{RequeueAfter: time.Second * 10}, nil
 		}
@@ -312,7 +312,7 @@ func (r *KanidmGroupReconciler) reconcileDelete(ctx context.Context, req ctrl.Re
 
 			// Verify group deleted from Kanidm target server
 			l.Info("Verifying that Kanidm group was deleted")
-			kanidmGroup, err = kClient.GetGroup(ctx, kanidmGroup.ID)
+			_, err = kClient.GetGroup(ctx, kanidmGroup.ID)
 			if err == nil {
 				l.Info("Waiting for Kanidm group to be deleted...")
 				return ctrl.Result{}, nil
@@ -379,7 +379,7 @@ func (r *KanidmGroupReconciler) compareGroupMembers(desiredMembers, actualMember
 	slices.Sort(normalizedMembers)
 	slices.Sort(desiredMembers)
 	if !slices.Equal(normalizedMembers, desiredMembers) {
-		err := fmt.Errorf("Member slices not equal. Desired: %s, Actual: %s", desiredMembers, normalizedMembers)
+		err := fmt.Errorf("member slices not equal. desired: %s, actual: %s", desiredMembers, normalizedMembers)
 		return err
 	}
 

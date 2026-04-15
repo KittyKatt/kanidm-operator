@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/KittyKatt/kanidm-operator/api/v1alpha1"
@@ -32,7 +33,7 @@ func (r *KanidmReconciler) getKanidmClientFromSecret(ctx context.Context, kanidm
 	// Create Kanidm client object
 	tokenBytes, ok := kTokenSecret.Data[kanidmRef.SecretRef.SecretKey]
 	if !ok {
-		err := fmt.Errorf(errorSecretKeyNotFound)
+		err := errors.New(errorSecretKeyNotFound)
 		return nil, err
 	}
 	kServiceAccountToken := string(tokenBytes)
