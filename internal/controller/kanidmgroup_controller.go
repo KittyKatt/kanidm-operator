@@ -24,14 +24,11 @@ import (
 	"strings"
 	"time"
 
-	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/log"
-	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	kanidmv1alpha1 "github.com/KittyKatt/kanidm-operator/api/v1alpha1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -42,15 +39,20 @@ import (
 )
 
 const (
+	// kanidmGroupFinalizer is used to ensure cleanup of resources when a KanidmGroup is deleted.
 	kanidmGroupFinalizer = "kanidm.k8ekat.dev/finalizer"
-	typeMembersUpdated   = "MembersUpdated"
-	typeExists           = "Exists"
-	typeDegraded         = "Degraded"
+
+	// kanidmGroupKind is used for logging and event recording to identify the Kind of resource.
+	kanidmGroupKind = "KanidmGroup"
+
+	// typeMembersUpdated is the Condition type used to indicate that the members of the Kanidm group
+	// have been synced with the KanidmGroup resource spec.
+	typeMembersUpdated = "MembersUpdated"
 )
 
 // KanidmGroupReconciler reconciles a KanidmGroup object
 type KanidmGroupReconciler struct {
-	client.Client
+	*KanidmReconciler
 	Scheme *runtime.Scheme
 }
 
@@ -66,77 +68,45 @@ func (r *KanidmGroupReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	baseLogger := log.FromContext(ctx).WithName("kanidmgroup_controller")
 	ctx = log.IntoContext(ctx, baseLogger)
 	l := baseLogger
-	l.Info("Reconciling KandimGroup")
+	l.Info(fmt.Sprintf("Reconciling %s", kanidmGroupKind))
 
 	group := &kanidmv1alpha1.KanidmGroup{}
 	err := r.Get(ctx, req.NamespacedName, group)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
-			l.Info("KanidmGroup resource not found. Ignoring since object must be deleted")
+			l.Info(fmt.Sprintf("%s resource not found. Ignoring since object must be deleted", kanidmGroupKind))
 			return ctrl.Result{}, nil
 		}
-		l.Error(err, "Unable to fetch KanidmGroup: Error reading resource")
+		l.Error(err, fmt.Sprintf("Unable to fetch %s: Error reading resource", kanidmGroupKind))
 		return ctrl.Result{}, err
 	}
 
 	// Add a preliminary Unknown condition if there are none set yet
 	if len(group.Status.Conditions) == 0 {
-		err := r.updateStatusCondition(ctx, req, group, typeExists, metav1.ConditionUnknown, "Reconciling", "Starting reconciliation.")
+		err := r.updateStatusCondition(ctx, req, group, typeExists, metav1.ConditionUnknown, reasonReconciling, "Starting reconciliation.")
 		if err != nil {
-			l.Error(err, "Failed to update KanidmGroup status")
+			l.Error(err, fmt.Sprintf("Failed to update %s status", kanidmGroupKind))
 			return ctrl.Result{}, err
 		}
 	}
 
 	// Check for existing finalizer, add if it does not exist
-	if !controllerutil.ContainsFinalizer(group, kanidmGroupFinalizer) {
-		l.Info("Adding finalizer to KanidmGroup")
-		err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-			if err := r.Get(ctx, req.NamespacedName, group); err != nil {
-				l.Error(err, "Failed to re-fetch KanidmGroup")
-				return err
-			}
-
-			if ok := controllerutil.AddFinalizer(group, kanidmGroupFinalizer); !ok {
-				err := fmt.Errorf("finalizer for KanidmGroup was not added")
-				l.Error(err, "Failed to add finalizer for KanidmGroup")
-				return err
-			}
-
-			if err := r.Update(ctx, group); err != nil {
-				return err
-			}
-
-			if ok := controllerutil.ContainsFinalizer(group, kanidmGroupFinalizer); !ok {
-				err = fmt.Errorf("finalizer for KanidmGroup was not present after update")
-				return err
-			}
-
-			return nil
-		})
-		if err != nil {
-			l.Error(err, "Failed to update custom resource to add finalizer")
-			return ctrl.Result{}, err
-		}
-	}
-
-	// Pull Kanidm service account token from Secret
-	kTokenSecret := &corev1.Secret{}
-	if err := r.Get(ctx, client.ObjectKey{Name: group.Spec.KanidmRef.SecretRef.Name, Namespace: group.Spec.KanidmRef.SecretRef.Namespace}, kTokenSecret); err != nil {
-		if apierrors.IsNotFound(err) {
-			l.Error(err, "Unable to fetch admin Secret: Secret Not Found")
-			return ctrl.Result{}, nil
-		}
-		l.Error(err, "Unable to fetch admin Secret: Error reading resource")
+	if err := r.ensureFinalizer(ctx, req, kanidmGroupKind, group, kanidmGroupFinalizer); err != nil {
+		l.Error(err, fmt.Sprintf("Failed to ensure finalizer was added for %s", kanidmGroupKind))
 		return ctrl.Result{}, err
 	}
 
-	// Create Kanidm client object
-	kServiceAccountToken := string(kTokenSecret.Data[group.Spec.KanidmRef.SecretRef.SecretKey])
-	kClient := kanidmClient.NewClient(
-		group.Spec.KanidmRef.URL,
-		kServiceAccountToken,
-	)
+	// Get Kanidm client object from Secret reference in Spec
+	kClient, err := r.getKanidmClientFromSecret(ctx, &group.Spec.KanidmRef)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			l.Error(err, "Unable to fetch admin Secret: Secret Not Found")
+			return ctrl.Result{RequeueAfter: time.Second * 10}, nil
+		} else if errors.Is(err, fmt.Errorf(errorSecretKeyNotFound)) {
+			l.Error(err, "Unable to fetch admin Secret: Secret key not found in Secret data")
+			return ctrl.Result{RequeueAfter: time.Second * 10}, nil
+		}
+	}
 
 	// Delete Kanidm group if marked for deletion
 	isKanidmGroupMarkedToBeDeleted := group.DeletionTimestamp != nil && !group.DeletionTimestamp.IsZero()
@@ -172,7 +142,7 @@ func (r *KanidmGroupReconciler) reconcileCreateOrUpdate(ctx context.Context, req
 	}
 
 	// Update status Condition to show that group exists
-	err := r.updateStatusCondition(ctx, req, group, typeExists, metav1.ConditionTrue, "Exists", "Group exists.")
+	err := r.updateStatusCondition(ctx, req, group, typeExists, metav1.ConditionTrue, typeExists, "Group exists.")
 	if err != nil {
 		l.Error(err, "Error updating status condition for group Exists")
 		return ctrl.Result{}, err
@@ -202,8 +172,8 @@ func (r *KanidmGroupReconciler) reconcileCreateOrUpdate(ctx context.Context, req
 			return ctrl.Result{}, err
 		}
 
-		l.Info("Updating MembersUpdated condition on KanidmGroup")
-		err = r.updateStatusCondition(ctx, req, group, typeMembersUpdated, metav1.ConditionTrue, "AttributesMatch", "Group has desired members.")
+		l.Info(fmt.Sprintf("Updating MembersUpdated condition on %s", kanidmGroupKind))
+		err = r.updateStatusCondition(ctx, req, group, typeMembersUpdated, metav1.ConditionTrue, reasonAttributesMatch, "Group has desired members.")
 		if err != nil {
 			l.Error(err, "Error updating status condition MembersUpdated")
 			return ctrl.Result{}, err
@@ -213,7 +183,7 @@ func (r *KanidmGroupReconciler) reconcileCreateOrUpdate(ctx context.Context, req
 	// Update final status fields to indicate Ready and group information
 	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		if err := r.Get(ctx, req.NamespacedName, group); err != nil {
-			l.Error(err, "Failed to re-fetch KanidmGroup")
+			l.Error(err, fmt.Sprintf("Failed to re-fetch %s", kanidmGroupKind))
 			return err
 		}
 
@@ -243,15 +213,15 @@ func (r *KanidmGroupReconciler) reconcileDelete(ctx context.Context, req ctrl.Re
 		kanidmGroup, err := kClient.GetGroup(ctx, group.Name)
 		if err != nil {
 			if errors.Is(err, kanidmClient.ErrNotFound) {
-				l.Info("KanidmGroup to delete not found in Kanidm, assuming already deleted")
-				return ctrl.Result{Requeue: false}, nil
+				l.Info(fmt.Sprintf("%s to delete not found in Kanidm, assuming already deleted", kanidmGroupKind))
+				return ctrl.Result{}, nil
 			}
 			l.Error(err, "Error retrieving group from Kanidm for deletion")
 			return ctrl.Result{}, err
 		} else {
 			// Update status Condition to indicate the finalizing process has started
-			l.Info("Marking KanidmGroup for deletion")
-			err = r.updateStatusCondition(ctx, req, group, typeDegraded, metav1.ConditionUnknown, "Finalizing", "Performing finalizer operations.")
+			l.Info(fmt.Sprintf("Marking %s for deletion", kanidmGroupKind))
+			err = r.updateStatusCondition(ctx, req, group, typeDegraded, metav1.ConditionUnknown, reasonFinalizing, "Performing finalizer operations.")
 			if err != nil {
 				l.Error(err, "Error updating status condition to indicate performing finalizers")
 			}
@@ -273,48 +243,32 @@ func (r *KanidmGroupReconciler) reconcileDelete(ctx context.Context, req ctrl.Re
 
 			// Update status Condition to indicate finalizer operations are finished
 			l.Info("Marking finalizer operations finished")
-			err = r.updateStatusCondition(ctx, req, group, typeDegraded, metav1.ConditionTrue, "Finalizing", "All finalizer operations finished.")
+			err = r.updateStatusCondition(ctx, req, group, typeDegraded, metav1.ConditionTrue, reasonFinalizing, "All finalizer operations finished.")
 			if err != nil {
 				l.Error(err, "Error updating status condition to mark finalizer operations finished")
 			}
 		}
 
 		// Remove finalizer after all actions have been completed
-		l.Info("Removing finalizer on KanidmGroup resource")
-		err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
-			if err := r.Get(ctx, req.NamespacedName, group); err != nil {
-				l.Error(err, "Failed to re-fetch KanidmGroup")
-				return err
-			}
-
-			if ok := controllerutil.RemoveFinalizer(group, kanidmGroupFinalizer); !ok {
-				err = fmt.Errorf("finalizer for KanidmGroup was not removed")
-				l.Error(err, "Failed to remove finalizer for KanidmGroup")
-				return err
-			}
-
-			if err := r.Update(ctx, group); err != nil {
-				return err
-			}
-
-			return nil
-		})
-		if err != nil {
-			l.Error(err, "Failed to update after removing finalizer for KanidmGroup")
+		l.Info(fmt.Sprintf("Removing finalizer on %s resource", kanidmGroupKind))
+		if err := r.removeFinalizer(ctx, req, kanidmGroupKind, group, kanidmGroupFinalizer); err != nil {
+			l.Error(err, fmt.Sprintf("Failed to remove finalizer from %s resource", kanidmGroupKind))
 			return ctrl.Result{}, err
 		}
+
+		return ctrl.Result{Requeue: false}, nil
 	}
 
-	return ctrl.Result{RequeueAfter: time.Second * 5}, nil
+	return ctrl.Result{Requeue: false}, nil
 }
 
 // updateStatusCondition updates a resource status Condition with a given Type, Status, Reason, and Message
 func (r *KanidmGroupReconciler) updateStatusCondition(ctx context.Context, req ctrl.Request, group *kanidmv1alpha1.KanidmGroup, conditionType string, status metav1.ConditionStatus, reason, message string) error {
-	l := logf.FromContext(ctx)
+	l := log.FromContext(ctx)
 
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		if err := r.Get(ctx, req.NamespacedName, group); err != nil {
-			l.Error(err, "Failed to re-fetch KanidmGroup")
+			l.Error(err, fmt.Sprintf("Failed to re-fetch %s", kanidmGroupKind))
 			return err
 		}
 
@@ -330,7 +284,7 @@ func (r *KanidmGroupReconciler) updateStatusCondition(ctx context.Context, req c
 		return updateErr
 	})
 	if err != nil {
-		l.Error(err, "Failed to update KanidmGroup status")
+		l.Error(err, fmt.Sprintf("Failed to update %s status", kanidmGroupKind))
 		return err
 	}
 
