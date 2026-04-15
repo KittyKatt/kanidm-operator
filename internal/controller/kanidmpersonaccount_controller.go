@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"time"
 
@@ -194,7 +195,7 @@ func (r *KanidmPersonAccountReconciler) reconcileCreateOrUpdate(ctx context.Cont
 	if err := r.compareMailAddresses(person.Spec.Mail, kPerson.Mail); err != nil {
 		l.Info("Updating Kanidm person mail addresses")
 		if err = kClient.UpdatePerson(ctx, kPerson.ID, person.Spec.DisplayName, person.Spec.Mail); err != nil {
-			l.Error(err, "Error updating Kanidm person")
+			l.Error(err, "Error updating Kanidm person with desired mail addresses")
 			return ctrl.Result{}, err
 		}
 
@@ -214,6 +215,89 @@ func (r *KanidmPersonAccountReconciler) reconcileCreateOrUpdate(ctx context.Cont
 		if err != nil {
 			l.Error(err, fmt.Sprintf("Error updating status condition %s", typeMailUpdated))
 			return ctrl.Result{}, err
+		}
+	}
+
+	// Set person account POSIX attributes if provided
+	if person.Spec.PosixAttributes != nil {
+		observedPosixAttributes := kanidmv1alpha1.KanidmPersonAccountPosixAttributes{
+			GidNumber: kPerson.GidNumber,
+			Shell:     kPerson.LoginShell,
+		}
+		desiredPosixAttributes := kanidmv1alpha1.KanidmPersonAccountPosixAttributes{
+			GidNumber: person.Spec.PosixAttributes.GidNumber,
+			Shell:     person.Spec.PosixAttributes.Shell,
+		}
+		if person.Spec.PosixAttributes.GidNumber == "" && kPerson.GidNumber != "" {
+			desiredPosixAttributes.GidNumber = kPerson.GidNumber
+		}
+		if !reflect.DeepEqual(desiredPosixAttributes, observedPosixAttributes) || kPerson.GidNumber == "" {
+			if kPerson.GidNumber == "" {
+				l.Info("Initializing Kanidm person account POSIX attributes")
+				if err := kClient.SetPersonPosixAttributes(ctx, person.Name, "", ""); err != nil {
+					l.Error(err, "Error initializing Kanidm person account with POSIX attributes.")
+					return ctrl.Result{}, err
+				}
+
+				// refresh person account from Kanidm to get new attributes
+				kPerson, err = kClient.GetPerson(ctx, person.Name)
+				if err != nil {
+					l.Error(err, "Error refreshing person account from Kanidm")
+					return ctrl.Result{}, nil
+				}
+			}
+
+			l.Info("Updating Kanidm person account POSIX attributes")
+			if err := kClient.SetPersonPosixAttributes(
+				ctx,
+				person.Name,
+				person.Spec.PosixAttributes.GidNumber,
+				person.Spec.PosixAttributes.Shell,
+			); err != nil {
+				l.Error(err, "Error updating Kanidm person account with desired POSIX attributes")
+				return ctrl.Result{}, err
+			}
+
+			// refresh person account from Kanidm to get new attributes
+			kPerson, err = kClient.GetPerson(ctx, person.Name)
+			if err != nil {
+				l.Error(err, "Error refreshing person account from Kanidm")
+				return ctrl.Result{}, nil
+			}
+
+			// Check for attribute matches after update
+			if person.Spec.PosixAttributes.GidNumber != "" && person.Spec.PosixAttributes.GidNumber != kPerson.GidNumber {
+				l.Error(err, "GID number does not match desired GID number after update")
+				return ctrl.Result{}, nil
+			}
+			if person.Spec.PosixAttributes.Shell != kPerson.LoginShell {
+				l.Error(err, "Login shell does not match desired login shell after update")
+				return ctrl.Result{}, nil
+			}
+
+			// Update status fields with POSIX information
+			err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+				if err := r.Get(ctx, req.NamespacedName, person); err != nil {
+					l.Error(err, fmt.Sprintf("Failed to re-fetch %s", kindKanidmPersonAccount))
+					return err
+				}
+
+				person.Status.GID = kPerson.GidNumber
+
+				updateErr := r.Status().Update(ctx, person)
+				return updateErr
+			})
+			if err != nil {
+				l.Error(err, "Error updating the GID number is KanidmPersonAccount status")
+				return ctrl.Result{}, err
+			}
+
+			// Update PosixInitialized status condition
+			err = r.updateStatusCondition(ctx, req, person, typePosixInitialized, metav1.ConditionTrue, reasonAttributesMatch, "Person has desired POSIX attributes.")
+			if err != nil {
+				l.Error(err, fmt.Sprintf("Error updating status condition %s", typePosixInitialized))
+				return ctrl.Result{}, err
+			}
 		}
 	}
 

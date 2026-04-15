@@ -89,6 +89,21 @@ spec:
                 items:
                   type: string
                 type: array
+              posixAttributes:
+                description: |-
+                  PosixAttributes defines the POSIX/UNIX attributes of a person account in Kanidm.
+                  Unsetting this value after any initialization of POSIX attributes does not unset them in Kanidm
+                  and only stops the operator from managing them.
+                properties:
+                  gidnumber:
+                    description: GidNumber defines the desired POSIX UID/GID of the
+                      created person account and their user group.
+                    type: string
+                  shell:
+                    description: Shell defines the desired POSIX login shell for the
+                      person account.
+                    type: string
+                type: object
             required:
             - displayName
             - kanidmRef
@@ -154,6 +169,10 @@ spec:
                   - type
                   type: object
                 type: array
+              gid:
+                description: GID represents the POSIX GID number of the Kanidm person
+                  account.
+                type: string
               ready:
                 description: Ready defines if the resource has been successfully reconciled
                   with the target Kanidm server.
