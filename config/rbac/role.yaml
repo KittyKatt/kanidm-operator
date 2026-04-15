@@ -23,6 +23,7 @@ rules:
   - kanidm.k8ekat.dev
   resources:
   - kanidmgroups
+  - kanidmpersonaccounts
   verbs:
   - create
   - delete
@@ -35,12 +36,14 @@ rules:
   - kanidm.k8ekat.dev
   resources:
   - kanidmgroups/finalizers
+  - kanidmpersonaccounts/finalizers
   verbs:
   - update
 - apiGroups:
   - kanidm.k8ekat.dev
   resources:
   - kanidmgroups/status
+  - kanidmpersonaccounts/status
   verbs:
   - get
   - patch
