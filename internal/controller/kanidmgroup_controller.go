@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -177,6 +178,82 @@ func (r *KanidmGroupReconciler) reconcileCreateOrUpdate(ctx context.Context, req
 		if err != nil {
 			l.Error(err, "Error updating status condition MembersUpdated")
 			return ctrl.Result{}, err
+		}
+	}
+
+	// Set group POSIX attributes if provided
+	if group.Spec.PosixAttributes != nil {
+		observedPosixAttributes := kanidmv1alpha1.KanidmGroupPosixAttributes{
+			GidNumber: kGroup.GidNumber,
+		}
+		desiredPosixAttributes := kanidmv1alpha1.KanidmGroupPosixAttributes{
+			GidNumber: group.Spec.PosixAttributes.GidNumber,
+		}
+		if group.Spec.PosixAttributes.GidNumber == "" && kGroup.GidNumber != "" {
+			desiredPosixAttributes.GidNumber = kGroup.GidNumber
+		}
+		if !reflect.DeepEqual(desiredPosixAttributes, observedPosixAttributes) || kGroup.GidNumber == "" {
+			if kGroup.GidNumber == "" {
+				l.Info("Initializing Kanidm group POSIX attributes")
+				if err := kClient.SetGroupPosixAttributes(ctx, group.Name, ""); err != nil {
+					l.Error(err, "Error initializing Kanidm group with POSIX attributes.")
+					return ctrl.Result{}, err
+				}
+
+				// refresh group from Kanidm to get new attributes
+				kGroup, err = kClient.GetGroup(ctx, group.Name)
+				if err != nil {
+					l.Error(err, "Error refreshing group from Kanidm")
+					return ctrl.Result{}, nil
+				}
+			}
+
+			l.Info("Updating Kanidm group POSIX attributes")
+			if err := kClient.SetGroupPosixAttributes(
+				ctx,
+				group.Name,
+				group.Spec.PosixAttributes.GidNumber,
+			); err != nil {
+				l.Error(err, "Error updating Kanidm group with desired POSIX attributes")
+				return ctrl.Result{}, err
+			}
+
+			// refresh group from Kanidm to get new attributes
+			kGroup, err := kClient.GetGroup(ctx, group.Name)
+			if err != nil {
+				l.Error(err, "Error refreshing group from Kanidm")
+				return ctrl.Result{}, nil
+			}
+
+			// Check for attribute matches after update
+			if group.Spec.PosixAttributes.GidNumber != "" && group.Spec.PosixAttributes.GidNumber != kGroup.GidNumber {
+				l.Error(err, "GID number does not match desired GID number after update")
+				return ctrl.Result{}, nil
+			}
+
+			// Update status fields with POSIX information
+			err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+				if err := r.Get(ctx, req.NamespacedName, group); err != nil {
+					l.Error(err, fmt.Sprintf("Failed to re-fetch %s", kindKanidmGroup))
+					return err
+				}
+
+				group.Status.GID = kGroup.GidNumber
+
+				updateErr := r.Status().Update(ctx, group)
+				return updateErr
+			})
+			if err != nil {
+				l.Error(err, "Error updating the GID number in KanidmGroup status")
+				return ctrl.Result{}, err
+			}
+
+			// Update PosixInitialized status condition
+			err = r.updateStatusCondition(ctx, req, group, typePosixInitialized, metav1.ConditionTrue, reasonAttributesMatch, "Group has desired POSIX attributes.")
+			if err != nil {
+				l.Error(err, fmt.Sprintf("Error updating status condition %s", typePosixInitialized))
+				return ctrl.Result{}, err
+			}
 		}
 	}
 
