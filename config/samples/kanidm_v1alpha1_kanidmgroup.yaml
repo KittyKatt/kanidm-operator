@@ -6,10 +6,9 @@ metadata:
     app.kubernetes.io/managed-by: kustomize
   name: kanidmgroup-sample
 spec:
-  name: test-group
   description: "I am a test group"
   members:
-  - test-user
+  - kanidmpersonaccount-sample
   kanidmRef:
     url: "https://idm.example.com"
     secretRef:
