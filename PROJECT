@@ -20,4 +20,13 @@ resources:
   kind: KanidmGroup
   path: github.com/KittyKatt/kanidm-operator/api/v1alpha1
   version: v1alpha1
+- api:
+    crdVersion: v1
+    namespaced: true
+  controller: true
+  domain: k8ekat.dev
+  group: kanidm
+  kind: KanidmPersonAccount
+  path: github.com/KittyKatt/kanidm-operator/api/v1alpha1
+  version: v1alpha1
 version: "3"

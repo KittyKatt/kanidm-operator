@@ -82,14 +82,8 @@ spec:
                 items:
                   type: string
                 type: array
-              name:
-                description: Name defines the desired name of the created group in
-                  Kanidm.
-                type: string
             required:
-            - description
             - kanidmRef
-            - name
             type: object
           status:
             description: KanidmGroupStatus defines the observed state of KanidmGroup.

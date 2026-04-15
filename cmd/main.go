@@ -203,10 +203,22 @@ func main() {
 	}
 
 	if err := (&controller.KanidmGroupReconciler{
-		Client: mgr.GetClient(),
+		KanidmReconciler: &controller.KanidmReconciler{
+			Client: mgr.GetClient(),
+		},
 		Scheme: mgr.GetScheme(),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "KanidmGroup")
+		os.Exit(1)
+	}
+	if err := (&controller.KanidmPersonAccountReconciler{
+		KanidmReconciler: &controller.KanidmReconciler{
+			Client: mgr.GetClient(),
+		},
+		Scheme:   mgr.GetScheme(),
+		Recorder: mgr.GetEventRecorderFor("person-account"),
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "unable to create controller", "controller", "KanidmPersonAccount")
 		os.Exit(1)
 	}
 	// +kubebuilder:scaffold:builder

@@ -1,0 +1,18 @@
+apiVersion: kanidm.k8ekat.dev/v1alpha1
+kind: KanidmPersonAccount
+metadata:
+  labels:
+    app.kubernetes.io/name: kanidm-operator
+    app.kubernetes.io/managed-by: kustomize
+  name: kanidmpersonaccount-sample
+spec:
+  displayName: "Kanidm Person Account Sample"
+  mail:
+  - kanidmpersonaccountsample@example.com
+  generateResetToken: true
+  kanidmRef:
+    url: "https://idm.example.com"
+    secretRef:
+      namespace: kanidm-operator-system
+      secretName: my-idm-auth
+      secretKey: my-service-account-token

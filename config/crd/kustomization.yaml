@@ -3,6 +3,7 @@
 # It should be run by config/default
 resources:
 - bases/kanidm.k8ekat.dev_kanidmgroups.yaml
+- bases/kanidm.k8ekat.dev_kanidmpersonaccounts.yaml
 # +kubebuilder:scaffold:crdkustomizeresource
 
 patches:

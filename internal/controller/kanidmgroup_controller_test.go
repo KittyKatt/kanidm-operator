@@ -69,7 +69,9 @@ var _ = Describe("KanidmGroup Controller", func() {
 		It("should successfully reconcile the resource", func() {
 			By("Reconciling the created resource")
 			controllerReconciler := &KanidmGroupReconciler{
-				Client: k8sClient,
+				KanidmReconciler: &KanidmReconciler{
+					Client: k8sClient,
+				},
 				Scheme: k8sClient.Scheme(),
 			}
 
