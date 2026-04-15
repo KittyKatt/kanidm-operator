@@ -13,6 +13,7 @@ const (
 	reasonReconciling     = "Reconciling"
 
 	// Condition types
-	typeExists   = "Exists"
-	typeDegraded = "Degraded"
+	typeExists           = "Exists"
+	typeDegraded         = "Degraded"
+	typePosixInitialized = "PosixInitialized"
 )

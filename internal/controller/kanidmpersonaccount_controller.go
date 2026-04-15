@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"time"
 
@@ -42,11 +43,11 @@ const (
 	// Updating the annotation to a new value causes the controller to generate a new token.
 	annotationForceTokenReset = "kanidm.k8ekat.dev/force-token-reset"
 
-	// kanidmPersonAccountFinalizer is used to ensure cleanup of resources when a KanidmPersonAccount is deleted.
-	kanidmPersonAccountFinalizer = "kanidm.k8ekat.dev/finalizer"
+	// finalizerKanidmPersonAccount is used to ensure cleanup of resources when a KanidmPersonAccount is deleted.
+	finalizerKanidmPersonAccount = "kanidm.k8ekat.dev/finalizer"
 
-	// kanidmPersonAccountKind is used for logging and event recording to identify the Kind of resource.
-	kanidmPersonAccountKind = "KanidmPersonAccount"
+	// kindKanidmPersonAccount is used for logging and event recording to identify the Kind of resource.
+	kindKanidmPersonAccount = "KanidmPersonAccount"
 
 	// typeTokenCreated is the Condition type used to indicate that a credential reset token has
 	// been created for the KanidmPersonAccount.
@@ -76,16 +77,16 @@ func (r *KanidmPersonAccountReconciler) Reconcile(ctx context.Context, req ctrl.
 	baseLogger := log.FromContext(ctx).WithName("kanidmpersonaccount_controller")
 	ctx = log.IntoContext(ctx, baseLogger)
 	l := baseLogger
-	l.Info(fmt.Sprintf("Reconciling %s", kanidmPersonAccountKind))
+	l.Info(fmt.Sprintf("Reconciling %s", kindKanidmPersonAccount))
 
 	person := &kanidmv1alpha1.KanidmPersonAccount{}
 	err := r.Get(ctx, req.NamespacedName, person)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
-			l.Info(fmt.Sprintf("%s resource not found. Ignoring since object must be deleted", kanidmPersonAccountKind))
+			l.Info(fmt.Sprintf("%s resource not found. Ignoring since object must be deleted", kindKanidmPersonAccount))
 			return ctrl.Result{}, nil
 		}
-		l.Error(err, fmt.Sprintf("Unabled to fetch %s: Error reading resource", kanidmPersonAccountKind))
+		l.Error(err, fmt.Sprintf("Unabled to fetch %s: Error reading resource", kindKanidmPersonAccount))
 		return ctrl.Result{}, err
 	}
 
@@ -93,14 +94,14 @@ func (r *KanidmPersonAccountReconciler) Reconcile(ctx context.Context, req ctrl.
 	if len(person.Status.Conditions) == 0 {
 		err := r.updateStatusCondition(ctx, req, person, typeExists, metav1.ConditionUnknown, "Reconciling", "Starting reconciliation.")
 		if err != nil {
-			l.Error(err, fmt.Sprintf("Failed to update %s status", kanidmPersonAccountKind))
+			l.Error(err, fmt.Sprintf("Failed to update %s status", kindKanidmPersonAccount))
 			return ctrl.Result{}, err
 		}
 	}
 
 	// Check for existing finalizer, add if it does not exist
-	if err := r.ensureFinalizer(ctx, req, kanidmPersonAccountKind, person, kanidmPersonAccountFinalizer); err != nil {
-		l.Error(err, fmt.Sprintf("Failed to ensure finalizer was added for %s", kanidmPersonAccountKind))
+	if err := r.ensureFinalizer(ctx, req, kindKanidmPersonAccount, person, finalizerKanidmPersonAccount); err != nil {
+		l.Error(err, fmt.Sprintf("Failed to ensure finalizer was added for %s", kindKanidmPersonAccount))
 		return ctrl.Result{}, err
 	}
 
@@ -175,7 +176,7 @@ func (r *KanidmPersonAccountReconciler) reconcileCreateOrUpdate(ctx context.Cont
 	// Update status fields with person information
 	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		if err := r.Get(ctx, req.NamespacedName, person); err != nil {
-			l.Error(err, fmt.Sprintf("Failed to re-fetch %s", kanidmPersonAccountKind))
+			l.Error(err, fmt.Sprintf("Failed to re-fetch %s", kindKanidmPersonAccount))
 			return err
 		}
 
@@ -194,7 +195,7 @@ func (r *KanidmPersonAccountReconciler) reconcileCreateOrUpdate(ctx context.Cont
 	if err := r.compareMailAddresses(person.Spec.Mail, kPerson.Mail); err != nil {
 		l.Info("Updating Kanidm person mail addresses")
 		if err = kClient.UpdatePerson(ctx, kPerson.ID, person.Spec.DisplayName, person.Spec.Mail); err != nil {
-			l.Error(err, "Error updating Kanidm person")
+			l.Error(err, "Error updating Kanidm person with desired mail addresses")
 			return ctrl.Result{}, err
 		}
 
@@ -209,11 +210,94 @@ func (r *KanidmPersonAccountReconciler) reconcileCreateOrUpdate(ctx context.Cont
 			return ctrl.Result{}, err
 		}
 
-		l.Info(fmt.Sprintf("Updating MailUpdated condition on %s", kanidmPersonAccountKind))
+		l.Info(fmt.Sprintf("Updating MailUpdated condition on %s", kindKanidmPersonAccount))
 		err = r.updateStatusCondition(ctx, req, person, typeMailUpdated, metav1.ConditionTrue, reasonAttributesMatch, "Person has desired mail addresses.")
 		if err != nil {
 			l.Error(err, fmt.Sprintf("Error updating status condition %s", typeMailUpdated))
 			return ctrl.Result{}, err
+		}
+	}
+
+	// Set person account POSIX attributes if provided
+	if person.Spec.PosixAttributes != nil {
+		observedPosixAttributes := kanidmv1alpha1.KanidmPersonAccountPosixAttributes{
+			GidNumber: kPerson.GidNumber,
+			Shell:     kPerson.LoginShell,
+		}
+		desiredPosixAttributes := kanidmv1alpha1.KanidmPersonAccountPosixAttributes{
+			GidNumber: person.Spec.PosixAttributes.GidNumber,
+			Shell:     person.Spec.PosixAttributes.Shell,
+		}
+		if person.Spec.PosixAttributes.GidNumber == "" && kPerson.GidNumber != "" {
+			desiredPosixAttributes.GidNumber = kPerson.GidNumber
+		}
+		if !reflect.DeepEqual(desiredPosixAttributes, observedPosixAttributes) || kPerson.GidNumber == "" {
+			if kPerson.GidNumber == "" {
+				l.Info("Initializing Kanidm person account POSIX attributes")
+				if err := kClient.SetPersonPosixAttributes(ctx, person.Name, "", ""); err != nil {
+					l.Error(err, "Error initializing Kanidm person account with POSIX attributes.")
+					return ctrl.Result{}, err
+				}
+
+				// refresh person account from Kanidm to get new attributes
+				kPerson, err = kClient.GetPerson(ctx, person.Name)
+				if err != nil {
+					l.Error(err, "Error refreshing person account from Kanidm")
+					return ctrl.Result{}, nil
+				}
+			}
+
+			l.Info("Updating Kanidm person account POSIX attributes")
+			if err := kClient.SetPersonPosixAttributes(
+				ctx,
+				person.Name,
+				person.Spec.PosixAttributes.GidNumber,
+				person.Spec.PosixAttributes.Shell,
+			); err != nil {
+				l.Error(err, "Error updating Kanidm person account with desired POSIX attributes")
+				return ctrl.Result{}, err
+			}
+
+			// refresh person account from Kanidm to get new attributes
+			kPerson, err = kClient.GetPerson(ctx, person.Name)
+			if err != nil {
+				l.Error(err, "Error refreshing person account from Kanidm")
+				return ctrl.Result{}, nil
+			}
+
+			// Check for attribute matches after update
+			if person.Spec.PosixAttributes.GidNumber != "" && person.Spec.PosixAttributes.GidNumber != kPerson.GidNumber {
+				l.Error(err, "GID number does not match desired GID number after update")
+				return ctrl.Result{}, nil
+			}
+			if person.Spec.PosixAttributes.Shell != kPerson.LoginShell {
+				l.Error(err, "Login shell does not match desired login shell after update")
+				return ctrl.Result{}, nil
+			}
+
+			// Update status fields with POSIX information
+			err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+				if err := r.Get(ctx, req.NamespacedName, person); err != nil {
+					l.Error(err, fmt.Sprintf("Failed to re-fetch %s", kindKanidmPersonAccount))
+					return err
+				}
+
+				person.Status.GID = kPerson.GidNumber
+
+				updateErr := r.Status().Update(ctx, person)
+				return updateErr
+			})
+			if err != nil {
+				l.Error(err, "Error updating the GID number is KanidmPersonAccount status")
+				return ctrl.Result{}, err
+			}
+
+			// Update PosixInitialized status condition
+			err = r.updateStatusCondition(ctx, req, person, typePosixInitialized, metav1.ConditionTrue, reasonAttributesMatch, "Person has desired POSIX attributes.")
+			if err != nil {
+				l.Error(err, fmt.Sprintf("Error updating status condition %s", typePosixInitialized))
+				return ctrl.Result{}, err
+			}
 		}
 	}
 
@@ -256,7 +340,7 @@ func (r *KanidmPersonAccountReconciler) reconcileCreateOrUpdate(ctx context.Cont
 		// Update status with token metadata
 		err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
 			if err := r.Get(ctx, req.NamespacedName, person); err != nil {
-				l.Error(err, fmt.Sprintf("Failed to re-fetch %s", kanidmPersonAccountKind))
+				l.Error(err, fmt.Sprintf("Failed to re-fetch %s", kindKanidmPersonAccount))
 				return err
 			}
 
@@ -268,7 +352,7 @@ func (r *KanidmPersonAccountReconciler) reconcileCreateOrUpdate(ctx context.Cont
 			return updateErr
 		})
 		if err != nil {
-			l.Error(err, fmt.Sprintf("Failed to update %s status with token info", kanidmPersonAccountKind))
+			l.Error(err, fmt.Sprintf("Failed to update %s status with token info", kindKanidmPersonAccount))
 			return ctrl.Result{}, err
 		}
 
@@ -281,7 +365,7 @@ func (r *KanidmPersonAccountReconciler) reconcileCreateOrUpdate(ctx context.Cont
 	// Update final status fields to indicate Ready and person information
 	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		if err := r.Get(ctx, req.NamespacedName, person); err != nil {
-			l.Error(err, fmt.Sprintf("Failed to re-fetch %s", kanidmPersonAccountKind))
+			l.Error(err, fmt.Sprintf("Failed to re-fetch %s", kindKanidmPersonAccount))
 			return err
 		}
 
@@ -302,21 +386,21 @@ func (r *KanidmPersonAccountReconciler) reconcileDelete(ctx context.Context, req
 	l := log.FromContext(ctx)
 
 	// If resource has finalizer, go through finalizer actions
-	if controllerutil.ContainsFinalizer(person, kanidmPersonAccountFinalizer) {
+	if controllerutil.ContainsFinalizer(person, finalizerKanidmPersonAccount) {
 		// Lookup person by name in Kanidm
 		l.Info("Looking up Kanidm person for deletion")
 		kanidmPersonAccount, err := kClient.GetPerson(ctx, person.Name)
 		if err != nil {
 			if errors.Is(err, kanidmClient.ErrNotFound) {
-				l.Info(fmt.Sprintf("%s to delete not found in Kanidm, assuming already deleted", kanidmPersonAccountKind))
+				l.Info(fmt.Sprintf("%s to delete not found in Kanidm, assuming already deleted", kindKanidmPersonAccount))
 				return ctrl.Result{}, nil
 			} else {
-				l.Error(err, fmt.Sprintf("Error retrieving %s from Kanidm for deletion", kanidmPersonAccountKind))
+				l.Error(err, fmt.Sprintf("Error retrieving %s from Kanidm for deletion", kindKanidmPersonAccount))
 				return ctrl.Result{}, err
 			}
 		} else {
 			// Update status Condition to indicate the finalizing process has started
-			l.Info(fmt.Sprintf("Marking %s for deletion", kanidmPersonAccountKind))
+			l.Info(fmt.Sprintf("Marking %s for deletion", kindKanidmPersonAccount))
 			err = r.updateStatusCondition(ctx, req, person, typeDegraded, metav1.ConditionUnknown, reasonFinalizing, "Performing finalizer operations.")
 			if err != nil {
 				l.Error(err, "Error updating status condition to indicate performing finalizers")
@@ -349,9 +433,9 @@ func (r *KanidmPersonAccountReconciler) reconcileDelete(ctx context.Context, req
 		}
 
 		// Remove finalizer after all actions have been completed
-		l.Info(fmt.Sprintf("Removing finalizer on %s resource", kanidmPersonAccountKind))
-		if err := r.removeFinalizer(ctx, req, kanidmPersonAccountKind, person, kanidmPersonAccountFinalizer); err != nil {
-			l.Error(err, fmt.Sprintf("Failed to remove finalizer from %s resource", kanidmPersonAccountKind))
+		l.Info(fmt.Sprintf("Removing finalizer on %s resource", kindKanidmPersonAccount))
+		if err := r.removeFinalizer(ctx, req, kindKanidmPersonAccount, person, finalizerKanidmPersonAccount); err != nil {
+			l.Error(err, fmt.Sprintf("Failed to remove finalizer from %s resource", kindKanidmPersonAccount))
 			return ctrl.Result{}, err
 		}
 
@@ -381,7 +465,7 @@ func (r *KanidmPersonAccountReconciler) updateStatusCondition(ctx context.Contex
 
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		if err := r.Get(ctx, req.NamespacedName, person); err != nil {
-			l.Error(err, fmt.Sprintf("Failed to re-fetch %s", kanidmPersonAccountKind))
+			l.Error(err, fmt.Sprintf("Failed to re-fetch %s", kindKanidmPersonAccount))
 			return err
 		}
 
@@ -397,7 +481,7 @@ func (r *KanidmPersonAccountReconciler) updateStatusCondition(ctx context.Contex
 		return updateErr
 	})
 	if err != nil {
-		l.Error(err, fmt.Sprintf("Failed to update %s status", kanidmPersonAccountKind))
+		l.Error(err, fmt.Sprintf("Failed to update %s status", kindKanidmPersonAccount))
 		return err
 	}
 

@@ -34,9 +34,12 @@ type KanidmPersonAccountSpec struct {
 	// +optional
 	Mail []string `json:"mail,omitempty"`
 
-	// KanidmRef defines details about how to connect to the target Kanidm server.
+	// PosixAttributes defines the POSIX/UNIX attributes of a person account in Kanidm.
+	// Unsetting this value after any initialization of POSIX attributes does not unset them in Kanidm
+	// and only stops the operator from managing them.
 	// +operator-sdk:csv:customresourcedefinitions:type=spec
-	KanidmRef KanidmRef `json:"kanidmRef"`
+	// +optional
+	PosixAttributes *KanidmPersonAccountPosixAttributes `json:"posixAttributes"`
 
 	// GenerateResetToken requests creation of a credential reset token for the person account on initial reconciliation.
 	// To request a subsequent reset token, update the annotation
@@ -44,6 +47,23 @@ type KanidmPersonAccountSpec struct {
 	// +operator-sdk:csv:customresourcedefinitions:type=spec
 	// +optional
 	GenerateResetToken bool `json:"generateResetToken,omitempty"`
+
+	// KanidmRef defines details about how to connect to the target Kanidm server.
+	// +operator-sdk:csv:customresourcedefinitions:type=spec
+	KanidmRef KanidmRef `json:"kanidmRef"`
+}
+
+// KanidmPersonPosixAttributes defines the desired state of the POSIX attributes of a KanidmPersonAccount.
+type KanidmPersonAccountPosixAttributes struct {
+	// Shell defines the desired POSIX login shell for the person account.
+	// +operator-sdk:csv:customresourcedefinitions:type=spec
+	// +optional
+	Shell string `json:"shell,omitempty"`
+
+	// GidNumber defines the desired POSIX UID/GID of the created person account and their user group.
+	// +operator-sdk:csv:customresourcedefinitions:type=spec
+	// +optional
+	GidNumber string `json:"gidnumber,omitempty"`
 }
 
 // KanidmPersonAccountStatus defines the observed state of KanidmPersonAccount.
@@ -59,6 +79,10 @@ type KanidmPersonAccountStatus struct {
 	// SPN defines the full service principal name of the Kanidm person account.
 	// +operator-sdk:csv:customresourcedefinitions:type=status
 	SPN string `json:"spn"`
+
+	// GID represents the POSIX GID number of the Kanidm person account.
+	// +operator-sdk:csv:customresourcedefinitions:type=status
+	GID string `json:"gid,omitempty"`
 
 	// ResetTokenCreatedAt records when the last reset token was created.
 	// +operator-sdk:csv:customresourcedefinitions:type=status

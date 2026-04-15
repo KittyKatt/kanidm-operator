@@ -32,9 +32,24 @@ type KanidmGroupSpec struct {
 	// +optional
 	Members []string `json:"members,omitempty"`
 
+	// PosixAttributes defines the POSIX/UNIX attributes of a group in Kanidm.
+	// Unsetting this value after any initialization of POSIX attributes does not unset them in Kanidm
+	// and only stops the operator from managing them.
+	// +operator-sdk:csv:customresourcedefinitions:type=spec
+	// +optional
+	PosixAttributes *KanidmGroupPosixAttributes `json:"posixAttributes"`
+
 	// KanidmRef defines details about how to connect to the target Kanidm server.
 	// +operator-sdk:csv:customresourcedefinitions:type=spec
 	KanidmRef KanidmRef `json:"kanidmRef"`
+}
+
+// KanidmPersonPosixAttributes defines the desired state of the POSIX attributes of a KanidmPersonAccount.
+type KanidmGroupPosixAttributes struct {
+	// GidNumber defines the desired POSIX GID of the created group
+	// +operator-sdk:csv:customresourcedefinitions:type=spec
+	// +optional
+	GidNumber string `json:"gidnumber,omitempty"`
 }
 
 // KanidmGroupStatus defines the observed state of KanidmGroup.
@@ -50,6 +65,10 @@ type KanidmGroupStatus struct {
 	// SPN defines the full service principal name of the Kanidm group.
 	// +operator-sdk:csv:customresourcedefinitions:type=status
 	SPN string `json:"spn"`
+
+	// GID represents the POSIX GID number of the Kanidm person account.
+	// +operator-sdk:csv:customresourcedefinitions:type=status
+	GID string `json:"gid,omitempty"`
 
 	// Conditions store the status conditions of the Kanidm group
 	// +operator-sdk:csv:customresourcedefinitions:type=status
