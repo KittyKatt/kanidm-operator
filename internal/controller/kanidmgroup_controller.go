@@ -120,43 +120,37 @@ func (r *KanidmGroupReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 }
 
 // reconcileCreateOrUpdate creates new or updates existing Kanidm groups on the target server.
-func (r *KanidmGroupReconciler) reconcileCreateOrUpdate(ctx context.Context, req ctrl.Request, group *kanidmv1alpha1.KanidmGroup, kClient *kanidmClient.Client) (ctrl.Result, error) {
+func (r *KanidmGroupReconciler) reconcileCreateOrUpdate(
+	ctx context.Context,
+	req ctrl.Request,
+	group *kanidmv1alpha1.KanidmGroup,
+	kClient *kanidmClient.Client,
+) (ctrl.Result, error) {
 	l := log.FromContext(ctx)
 
-	// Attempt to find group with name, if none found create group
-	if _, err := kClient.GetGroup(ctx, group.Name); err != nil {
-		if errors.Is(err, kanidmClient.ErrNotFound) {
-			l.Info("Creating new Kanidm group")
-			kanidmGroup, err := kClient.CreateGroup(ctx, group.Name, group.Spec.Description)
-			if err != nil {
-				l.Error(err, "Error creating Kanidm group")
-				return ctrl.Result{}, err
-			}
-
-			if _, err := kClient.GetGroup(ctx, kanidmGroup.ID); err != nil {
-				if errors.Is(err, kanidmClient.ErrNotFound) {
-					l.Info("Kanidm group not yet reconciled, requeing...")
-					return ctrl.Result{RequeueAfter: time.Second * 5}, nil
-				}
-			}
-		}
+	kGroup, requeueTimer, err := r.ensureGroupExists(ctx, group, kClient)
+	if err != nil {
+		l.Error(err, "Error ensuring Kanidm group exists")
+		return ctrl.Result{RequeueAfter: time.Duration(requeueTimer) * time.Second}, nil
 	}
 
 	// Update status Condition to show that group exists
-	err := r.updateStatusCondition(ctx, req, group, typeExists, metav1.ConditionTrue, typeExists, "Group exists.")
-	if err != nil {
+	if err := r.updateStatusCondition(ctx, req, group, typeExists, metav1.ConditionTrue, typeExists, "Group exists."); err != nil {
 		l.Error(err, "Error updating status condition for group Exists")
 		return ctrl.Result{}, err
 	}
 
-	// Refresh kGroup with updated information from Kanidm
-	kGroup, err := kClient.GetGroup(ctx, group.Name)
-	if err != nil {
-		l.Error(err, "Error finding Kanidm group")
+	// Update status fields with group information
+	if err := r.updateStatusField(ctx, req, group, func(*kanidmv1alpha1.KanidmGroup) {
+		group.Status.UUID = kGroup.UUID
+		group.Status.SPN = kGroup.SPN
+	}); err != nil {
+		l.Error(err, fmt.Sprintf("Failed to update %s status with group information", kindKanidmGroup))
+		return ctrl.Result{}, err
 	}
 
 	// Compare desired group members with members pulled from Kanidm group. If these differ, updating group.
-	if err := r.compareGroupMembers(group.Spec.Members, kGroup.Members); err != nil {
+	if !r.doGroupMembersMatch(group.Spec.Members, kGroup.Members) {
 		l.Info("Updating Kanidm group members")
 		if err = kClient.UpdateGroup(ctx, kGroup.ID, group.Spec.Description, group.Spec.Members); err != nil {
 			l.Error(err, "Error updating Kanidm group")
@@ -168,8 +162,8 @@ func (r *KanidmGroupReconciler) reconcileCreateOrUpdate(ctx context.Context, req
 			l.Error(err, "Error finding Kanidm group")
 		}
 
-		if err := r.compareGroupMembers(group.Spec.Members, kGroup.Members); err != nil {
-			l.Error(err, "Desired members is not equal to actual members after update.")
+		if !r.doGroupMembersMatch(group.Spec.Members, kGroup.Members) {
+			l.Error(err, "Desired members does not match actual members after update.")
 			return ctrl.Result{}, err
 		}
 
@@ -183,104 +177,36 @@ func (r *KanidmGroupReconciler) reconcileCreateOrUpdate(ctx context.Context, req
 
 	// Set group POSIX attributes if provided
 	if group.Spec.PosixAttributes != nil {
-		observedPosixAttributes := kanidmv1alpha1.KanidmGroupPosixAttributes{
-			GidNumber: kGroup.GidNumber,
-		}
-		desiredPosixAttributes := kanidmv1alpha1.KanidmGroupPosixAttributes{
-			GidNumber: group.Spec.PosixAttributes.GidNumber,
-		}
-		if group.Spec.PosixAttributes.GidNumber == "" && kGroup.GidNumber != "" {
-			desiredPosixAttributes.GidNumber = kGroup.GidNumber
-		}
-		if !reflect.DeepEqual(desiredPosixAttributes, observedPosixAttributes) || kGroup.GidNumber == "" {
-			if kGroup.GidNumber == "" {
-				l.Info("Initializing Kanidm group POSIX attributes")
-				if err := kClient.SetGroupPosixAttributes(ctx, group.Name, ""); err != nil {
-					l.Error(err, "Error initializing Kanidm group with POSIX attributes.")
-					return ctrl.Result{}, err
-				}
-
-				// refresh group from Kanidm to get new attributes
-				kGroup, err = kClient.GetGroup(ctx, group.Name)
-				if err != nil {
-					l.Error(err, "Error refreshing group from Kanidm")
-					return ctrl.Result{}, nil
-				}
-			}
-
-			l.Info("Updating Kanidm group POSIX attributes")
-			if err := kClient.SetGroupPosixAttributes(
-				ctx,
-				group.Name,
-				group.Spec.PosixAttributes.GidNumber,
-			); err != nil {
-				l.Error(err, "Error updating Kanidm group with desired POSIX attributes")
-				return ctrl.Result{}, err
-			}
-
-			// refresh group from Kanidm to get new attributes
-			kGroup, err := kClient.GetGroup(ctx, group.Name)
+		if !r.doPosixAttributesMatch(kGroup, group) || kGroup.GidNumber == "" {
+			kGroup, err = r.reconcilePosixAttributes(ctx, req, group, kGroup, kClient)
 			if err != nil {
-				l.Error(err, "Error refreshing group from Kanidm")
-				return ctrl.Result{}, nil
-			}
-
-			// Check for attribute matches after update
-			if group.Spec.PosixAttributes.GidNumber != "" && group.Spec.PosixAttributes.GidNumber != kGroup.GidNumber {
-				l.Error(err, "GID number does not match desired GID number after update")
-				return ctrl.Result{}, nil
-			}
-
-			// Update status fields with POSIX information
-			err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
-				if err := r.Get(ctx, req.NamespacedName, group); err != nil {
-					l.Error(err, fmt.Sprintf("Failed to re-fetch %s", kindKanidmGroup))
-					return err
-				}
-
-				group.Status.GID = kGroup.GidNumber
-
-				updateErr := r.Status().Update(ctx, group)
-				return updateErr
-			})
-			if err != nil {
-				l.Error(err, "Error updating the GID number in KanidmGroup status")
-				return ctrl.Result{}, err
-			}
-
-			// Update PosixInitialized status condition
-			err = r.updateStatusCondition(ctx, req, group, typePosixInitialized, metav1.ConditionTrue, reasonAttributesMatch, "Group has desired POSIX attributes.")
-			if err != nil {
-				l.Error(err, fmt.Sprintf("Error updating status condition %s", typePosixInitialized))
+				l.Error(err, "Error reconciling POSIX attributes for Kanidm group")
 				return ctrl.Result{}, err
 			}
 		}
 	}
 
 	// Update final status fields to indicate Ready and group information
-	err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
-		if err := r.Get(ctx, req.NamespacedName, group); err != nil {
-			l.Error(err, fmt.Sprintf("Failed to re-fetch %s", kindKanidmGroup))
-			return err
-		}
-
+	if err := r.updateStatusField(ctx, req, group, func(*kanidmv1alpha1.KanidmGroup) {
 		group.Status.Ready = true
 		group.Status.UUID = kGroup.UUID
 		group.Status.SPN = kGroup.SPN
-
-		updateErr := r.Status().Update(ctx, group)
-		return updateErr
-	})
-	if err != nil {
-		l.Error(err, "Failed to update custom resource to add finalizer")
+	}); err != nil {
+		l.Error(err, fmt.Sprintf("Failed to update %s status with final Ready status", kindKanidmGroup))
 		return ctrl.Result{}, err
 	}
 
 	return ctrl.Result{}, nil
 }
 
-// reconcileDelete deletes existing Kanidm groups on the target server.
-func (r *KanidmGroupReconciler) reconcileDelete(ctx context.Context, req ctrl.Request, group *kanidmv1alpha1.KanidmGroup, kClient *kanidmClient.Client) (ctrl.Result, error) {
+// reconcileDelete handles the deletion of a Kanidm group by deleting the corresponding group
+// from the Kanidm target server and removing the finalizer from the resource.
+func (r *KanidmGroupReconciler) reconcileDelete(
+	ctx context.Context,
+	req ctrl.Request,
+	group *kanidmv1alpha1.KanidmGroup,
+	kClient *kanidmClient.Client,
+) (ctrl.Result, error) {
 	l := log.FromContext(ctx)
 
 	// If resource has finalizer, go through finalizer actions
@@ -339,8 +265,215 @@ func (r *KanidmGroupReconciler) reconcileDelete(ctx context.Context, req ctrl.Re
 	return ctrl.Result{Requeue: false}, nil
 }
 
-// updateStatusCondition updates a resource status Condition with a given Type, Status, Reason, and Message
-func (r *KanidmGroupReconciler) updateStatusCondition(ctx context.Context, req ctrl.Request, group *kanidmv1alpha1.KanidmGroup, conditionType string, status metav1.ConditionStatus, reason, message string) error {
+// reconcilePosixAttributes ensures that the POSIX attributes of a Kanidm person account are
+// initialized in Kanidm and updated to match the desired state in the Spec, and updates the status
+// conditions accordingly.
+func (r *KanidmGroupReconciler) reconcilePosixAttributes(
+	ctx context.Context,
+	req ctrl.Request,
+	group *kanidmv1alpha1.KanidmGroup,
+	kGroup *kanidmClient.Group,
+	kClient *kanidmClient.Client,
+) (*kanidmClient.Group, error) {
+	l := log.FromContext(ctx)
+
+	kGroup, err := r.ensurePosixAttributesInitialized(ctx, kClient, kGroup, group)
+	if err != nil {
+		l.Error(err, "Error ensuring POSIX attributes are initialized and retrieved for Kanidm group")
+		return nil, err
+	}
+
+	l.Info("Updating Kanidm group POSIX attributes")
+	if err := kClient.SetGroupPosixAttributes(
+		ctx,
+		group.Name,
+		group.Spec.PosixAttributes.GidNumber,
+	); err != nil {
+		l.Error(err, "Error updating Kanidm group with desired POSIX attributes")
+		return nil, err
+	}
+
+	// refresh group from Kanidm to get new attributes
+	kGroup, err = kClient.GetGroup(ctx, group.Name)
+	if err != nil {
+		l.Error(err, "Error refreshing group from Kanidm")
+		return nil, err
+	}
+
+	// Check for attribute matches after update
+	if !r.doPosixAttributesMatch(kGroup, group) {
+		err = errors.New("group ID number does not match desired group ID number after update")
+		l.Error(err, "POSIX attributes do not match")
+		return nil, err
+	}
+
+	// Update status fields with POSIX information
+	if err := r.updateStatusField(ctx, req, group, func(*kanidmv1alpha1.KanidmGroup) {
+		group.Status.GID = kGroup.GidNumber
+	}); err != nil {
+		l.Error(err, fmt.Sprintf("Failed to update %s status with GID number", kindKanidmGroup))
+		return nil, err
+	}
+
+	// Update PosixInitialized status condition
+	err = r.updateStatusCondition(ctx, req, group, typePosixInitialized, metav1.ConditionTrue, reasonAttributesMatch, "Group has desired POSIX attributes.")
+	if err != nil {
+		l.Error(err, fmt.Sprintf("Error updating status condition %s", typePosixInitialized))
+		return nil, err
+	}
+
+	return kGroup, nil
+}
+
+// ensureGroupExists ensures that a Kanidm group exists in Kanidm with the specified name
+func (r *KanidmGroupReconciler) ensureGroupExists(
+	ctx context.Context,
+	group *kanidmv1alpha1.KanidmGroup,
+	kClient *kanidmClient.Client,
+) (*kanidmClient.Group, int, error) {
+	l := log.FromContext(ctx)
+
+	// Lookup group by name in Kanidm
+	kGroup, err := kClient.GetGroup(ctx, group.Name)
+	if err == nil {
+		return kGroup, 0, nil
+	}
+
+	// If group is not found, create a new one
+	if !errors.Is(err, kanidmClient.ErrNotFound) {
+		l.Info("Creating new Kanidm group")
+		kGroup, err = kClient.CreateGroup(ctx, group.Name, group.Spec.Description)
+		if err != nil {
+			return nil, 0, fmt.Errorf("error creating Kanidm group: %s", err)
+		}
+	}
+
+	// Validate the new group exists in Kanidm before proceeding
+	if _, err := kClient.GetGroup(ctx, kGroup.ID); err != nil {
+		if errors.Is(err, kanidmClient.ErrNotFound) {
+			l.Info("Kanidm group not yet reconciled, requeing...")
+			return nil, 5, err
+		} else {
+			l.Error(err, "Error finding Kanidm group")
+			return nil, 5, err
+		}
+	}
+
+	// Refresh kGroup with updated information from Kanidm
+	kGroup, err = kClient.GetGroup(ctx, group.Name)
+	if err != nil {
+		l.Error(err, "Error finding Kanidm group")
+		return kGroup, 0, nil
+	}
+
+	return kGroup, 0, nil
+}
+
+// ensurePosixAttributesInitialized ensures that the POSIX attributes of a
+// Kanidm group are initialized in Kanidm and returns the updated group information.
+// This is necessary because POSIX attributescannot be updated in Kanidm until they
+// have been initialized with at least an empty value.
+func (r *KanidmGroupReconciler) ensurePosixAttributesInitialized(
+	ctx context.Context,
+	kClient *kanidmClient.Client,
+	kGroup *kanidmClient.Group,
+	group *kanidmv1alpha1.KanidmGroup,
+) (*kanidmClient.Group, error) {
+	l := log.FromContext(ctx)
+
+	if kGroup.GidNumber == "" {
+		l.Info("Initializing Kanidm group POSIX attributes")
+		if err := kClient.SetGroupPosixAttributes(ctx, group.Name, ""); err != nil {
+			l.Error(err, "Error initializing Kanidm group with POSIX attributes.")
+			return nil, err
+		}
+	}
+
+	// refresh group from Kanidm to get new attributes
+	kGroup, err := kClient.GetGroup(ctx, group.Name)
+	if err != nil {
+		l.Error(err, "Error refreshing group from Kanidm")
+		return nil, err
+	}
+
+	return kGroup, nil
+}
+
+// doPosixAttributesMatch compares the desired POSIX attributes in the Spec with the actual
+// POSIX attributes from Kanidm and returns false if these do not match
+func (r *KanidmGroupReconciler) doPosixAttributesMatch(kGroup *kanidmClient.Group, group *kanidmv1alpha1.KanidmGroup) bool {
+	observed := kanidmv1alpha1.KanidmGroupPosixAttributes{
+		GidNumber: kGroup.GidNumber,
+	}
+	desired := kanidmv1alpha1.KanidmGroupPosixAttributes{
+		GidNumber: group.Spec.PosixAttributes.GidNumber,
+	}
+	if group.Spec.PosixAttributes.GidNumber == "" && kGroup.GidNumber != "" {
+		desired.GidNumber = kGroup.GidNumber
+	}
+
+	return reflect.DeepEqual(desired, observed)
+}
+
+// doGroupMembersMatch compares the desired group members in the Spec with the actual group
+// members from Kanidm and returns false if these do not match.
+// This function normalizes the input member names for comparison by removing any domain components
+// (e.g. "@domain.com") from the member names returned by Kanidm before comparing to the desired member
+// names in the Spec.
+func (r *KanidmGroupReconciler) doGroupMembersMatch(desiredMembers, actualMembers []string) bool {
+	normalizedMembers := make([]string, len(actualMembers))
+	if len(actualMembers) > 0 {
+		for m, member := range actualMembers {
+			normalizedMembers[m] = strings.Split(member, "@")[0]
+		}
+	}
+	slices.Sort(normalizedMembers)
+	slices.Sort(desiredMembers)
+	return slices.Equal(normalizedMembers, desiredMembers)
+}
+
+// updateStatusField is a helper function to update the status fields of a KanidmGroup
+// resource with a provided update function that modifies the status fields on the provided
+// KanidmGroup object. This function handles re-fetching the resource and retrying the
+// update in case of conflicts.
+func (r *KanidmGroupReconciler) updateStatusField(
+	ctx context.Context,
+	req ctrl.Request,
+	group *kanidmv1alpha1.KanidmGroup,
+	updateFn func(*kanidmv1alpha1.KanidmGroup),
+) error {
+	l := log.FromContext(ctx)
+
+	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		if err := r.Get(ctx, req.NamespacedName, group); err != nil {
+			l.Error(err, fmt.Sprintf("Failed to re-fetch %s", kindKanidmGroup))
+			return err
+		}
+
+		updateFn(group)
+		if err := r.Status().Update(ctx, group); err != nil {
+			return err
+		}
+
+		return nil
+	}); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// updateStatusCondition is a helper function to update the status Conditions of a KanidmGroup
+// resource with a provided metav1.Condition. This function handles re-fetching the resource
+// and retrying the update in case of conflicts.
+func (r *KanidmGroupReconciler) updateStatusCondition(
+	ctx context.Context,
+	req ctrl.Request,
+	group *kanidmv1alpha1.KanidmGroup,
+	conditionType string,
+	status metav1.ConditionStatus,
+	reason, message string,
+) error {
 	l := log.FromContext(ctx)
 
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
@@ -362,24 +495,6 @@ func (r *KanidmGroupReconciler) updateStatusCondition(ctx context.Context, req c
 	})
 	if err != nil {
 		l.Error(err, fmt.Sprintf("Failed to update %s status", kindKanidmGroup))
-		return err
-	}
-
-	return nil
-}
-
-// compareGroupMembers normalizes, sorts, and compares two lists of group members that are represented by slices of string values
-func (r *KanidmGroupReconciler) compareGroupMembers(desiredMembers, actualMembers []string) error {
-	normalizedMembers := make([]string, len(actualMembers))
-	if len(actualMembers) > 0 {
-		for m, member := range actualMembers {
-			normalizedMembers[m] = strings.Split(member, "@")[0]
-		}
-	}
-	slices.Sort(normalizedMembers)
-	slices.Sort(desiredMembers)
-	if !slices.Equal(normalizedMembers, desiredMembers) {
-		err := fmt.Errorf("member slices not equal. desired: %s, actual: %s", desiredMembers, normalizedMembers)
 		return err
 	}
 
